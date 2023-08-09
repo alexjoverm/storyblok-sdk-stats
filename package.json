@@ -1,0 +1,8 @@
+{
+  "name": "storyblok-sdk-stats",
+  "version": "0.0.1",
+  "private": true,
+  "dependencies": {
+    "npm-stats-api": "^1.2.3"
+  }
+}

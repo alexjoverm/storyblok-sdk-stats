@@ -3,6 +3,6 @@
   "version": "0.0.1",
   "private": true,
   "dependencies": {
-    "npm-stats-api": "^1.2.3"
+    "npm-stats-api": "^2.0.2"
   }
 }

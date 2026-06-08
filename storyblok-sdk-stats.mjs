@@ -1,22 +1,6 @@
 import npm from "npm-stats-api";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const sdks = [
-  "storyblok",
-  "storyblok-js-client",
-  "@storyblok/js",
-  "@storyblok/react",
-  "@storyblok/vue",
-  "@storyblok/nuxt",
-  "@storyblok/svelte",
-  "@storyblok/astro",
-  "@storyblok/angular",
-  "@storyblok/richtext",
-  "@storyblok/api-client",
-  "@storyblok/management-api-client",
-  "@storyblok/live-preview",
-];
-
 // ANSI color helpers
 const c = {
   reset: "\x1b[0m",
@@ -29,6 +13,94 @@ const c = {
   magenta: "\x1b[35m",
   white: "\x1b[37m",
   gray: "\x1b[90m",
+};
+
+const GITHUB_API = "https://api.github.com";
+const MONOBLOK_REPO = "storyblok/monoblok";
+
+const ghHeaders = {
+  "User-Agent": "storyblok-sdk-stats",
+  Accept: "application/vnd.github.v3+json",
+};
+if (process.env.GITHUB_TOKEN) {
+  ghHeaders.Authorization = `token ${process.env.GITHUB_TOKEN}`;
+}
+
+const fetchJSON = async (url) => {
+  const res = await fetch(url, { headers: ghHeaders });
+  if (!res.ok) throw new Error(`GitHub API error: ${res.status} ${url}`);
+  return res.json();
+};
+
+const checkNpmPackage = async (name) => {
+  const npmRes = await fetch(`https://registry.npmjs.org/${name}`);
+  if (!npmRes.ok) return null;
+  const npmData = await npmRes.json();
+
+  const tags = npmData["dist-tags"] || {};
+  if (Object.keys(tags).length === 0) return null;
+
+  const latest = tags.latest;
+  const prerelease = !latest || /[-]/.test(latest);
+
+  return { name, prerelease };
+};
+
+const RELEASE_BRANCHES = ["alpha", "beta", "rc", "next"];
+
+const scanBranch = async (branch) => {
+  const entries = await fetchJSON(
+    `${GITHUB_API}/repos/${MONOBLOK_REPO}/contents/packages?ref=${branch}`,
+  );
+  return entries.filter((e) => e.type === "dir").map((e) => e.name);
+};
+
+const resolvePackage = async (dir, branch) => {
+  try {
+    const ref = branch ? `?ref=${branch}` : "";
+    const file = await fetchJSON(
+      `${GITHUB_API}/repos/${MONOBLOK_REPO}/contents/packages/${dir}/package.json${ref}`,
+    );
+    const json = JSON.parse(Buffer.from(file.content, "base64").toString());
+    if (json.private) return null;
+    return checkNpmPackage(json.name);
+  } catch {
+    return null;
+  }
+};
+
+const fetchPackages = async () => {
+  console.log(`${c.dim}Fetching packages from ${MONOBLOK_REPO}...${c.reset}`);
+
+  // 1. Scan main branch
+  const mainDirs = await scanBranch("main");
+  const mainPkgs = await Promise.all(
+    mainDirs.map((dir) => resolvePackage(dir)),
+  );
+  const found = mainPkgs.filter(Boolean);
+  const foundNames = new Set(found.map((p) => p.name));
+
+  // 2. Check release branches for packages that don't exist in main
+  for (const branch of RELEASE_BRANCHES) {
+    try {
+      const branchDirs = await scanBranch(branch);
+      const newDirs = branchDirs.filter((d) => !mainDirs.includes(d));
+      const extra = await Promise.all(
+        newDirs.map((dir) => resolvePackage(dir, branch)),
+      );
+      for (const pkg of extra.filter(Boolean)) {
+        if (!foundNames.has(pkg.name)) {
+          found.push(pkg);
+          foundNames.add(pkg.name);
+        }
+      }
+    } catch {
+      // branch doesn't exist, skip
+    }
+  }
+
+  console.log(`${c.dim}Found ${found.length} published packages${c.reset}\n`);
+  return found;
 };
 
 const createDateString = (offset, initDate) => {
@@ -63,12 +135,15 @@ const saveCache = (cache) =>
 const cache = loadCache();
 let cacheHits = 0;
 
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
 const fetchStat = async (pkg, d1, d0) => {
   const key = `${pkg}:${d1}:${d0}`;
   if (cache[key] !== undefined) {
     cacheHits++;
     return cache[key];
   }
+  await delay(200);
   const { body } = await npm.stat(pkg, d1, d0);
   cache[key] = body.downloads;
   return body.downloads;
@@ -93,10 +168,7 @@ const dimColumns = new Set(["Avg/mo (cur)", "Avg/mo (prev)"]);
 
 const printTable = (rows, columns) => {
   const widths = columns.map((col) =>
-    Math.max(
-      col.length,
-      ...rows.map((r) => stripAnsi(String(r[col])).length),
-    ),
+    Math.max(col.length, ...rows.map((r) => stripAnsi(String(r[col])).length)),
   );
 
   const line = (left, mid, right, fill = "─") =>
@@ -128,7 +200,7 @@ const printTable = (rows, columns) => {
   console.log(line("└", "┴", "┘"));
 };
 
-const generateResults = async ({ label1, label2, days, p1, p2 }) => {
+const generateResults = async (sdks, { label1, label2, days, p1, p2 }) => {
   const months = Math.round(days / 30);
   const showMonthly = months > 1;
 
@@ -138,12 +210,13 @@ const generateResults = async ({ label1, label2, days, p1, p2 }) => {
     ${c.cyan}${label2}:${c.reset} ${p2.d1} ${c.dim}→${c.reset} ${p2.d0}
 `);
 
-  for (const sdk of sdks) {
+  for (const { name: sdk, prerelease } of sdks) {
     const firstDl = await fetchStat(sdk, p1.d1, p1.d0);
     const secondDl = await fetchStat(sdk, p2.d1, p2.d0);
 
+    const label = prerelease ? `${sdk} ${c.yellow}(pre)${c.reset}` : sdk;
     const row = {
-      SDK: sdk,
+      SDK: label,
       [label1]: fmt(firstDl),
       [label2]: fmt(secondDl),
       Growth: colorGrowth(calculateDelta(secondDl, firstDl)),
@@ -216,10 +289,13 @@ ${c.bold}${c.cyan}-----------------------------
 -----------------------------${c.reset}
 `);
   try {
-    for (const period of periods) await generateResults(period);
+    const sdks = await fetchPackages();
+    for (const period of periods) await generateResults(sdks, period);
     saveCache(cache);
     if (cacheHits > 0) {
-      console.log(`${c.dim}(${cacheHits} results served from cache — delete .stats-cache.json to refresh)${c.reset}`);
+      console.log(
+        `${c.dim}(${cacheHits} results served from cache — delete .stats-cache.json to refresh)${c.reset}`,
+      );
     }
   } catch (e) {
     saveCache(cache);
